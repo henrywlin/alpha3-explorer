@@ -61,7 +61,7 @@ async function uncompress(buf){
  return new Response(stream).text();
 }
 async function loadFile(key,[path,n],signal){
- if(seeds[path])return readTable(key,path,n,await uncompress(Uint8Array.from(atob(seeds[path]),x=>x.charCodeAt(0))));
+ if(typeof seeds!=="undefined"&&seeds[path])return readTable(key,path,n,await uncompress(Uint8Array.from(atob(seeds[path]),x=>x.charCodeAt(0))));
  for(const url of [originPath+path,"https://cdn.jsdelivr.net/gh/victorivo4/alpha3-bosonic-action@"+revision+"/action/"+path]){
    try{
      const req=await fetch(url,{signal,credentials:"omit",referrerPolicy:"no-referrer"});
@@ -242,6 +242,42 @@ function match(r,rows){
 }
 
 
+// Decode large tables off the main thread. Send batches so the UI can still handle input.
+if(typeof document==="undefined"){
+ self.onmessage=async({data:{key,files}})=>{
+  try{
+   const controller=new AbortController();
+   const tables=await Promise.all(files.map(file=>loadFile(key,file,controller.signal)));
+   for(const table of tables){
+    for(let i=0;i<table.length;i+=256)self.postMessage({batch:table.slice(i,i+256)})
+   }
+   self.postMessage({done:true})
+  }catch(e){self.postMessage({error:e.message})}
+ }
+}else{
+const scriptUrl=document.currentScript.src;
+async function loadSectorData(key,signal){
+ const files=catalog[key][1];
+ const direct=async()=>(await Promise.all(files.map(file=>loadFile(key,file,signal)))).flat();
+ if(!window.Worker||files.reduce((n,v)=>n+v[1],0)<500||files.every(([p])=>seeds[p]))return direct();
+ let worker;
+ try{worker=new Worker(scriptUrl)}catch{return direct()}
+ const chunks=[];
+ const stop=()=>worker.terminate();
+ try{
+  return await new Promise((resolve,reject)=>{
+   signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+   worker.onerror=()=>{stop();resolve(direct())};
+   worker.onmessage=({data})=>{
+    if(data.error)reject(Error(data.error));
+    else if(data.done)resolve(chunks);
+    else chunks.push(...data.batch)
+   };
+   worker.postMessage({key,files})
+  })
+ }finally{stop()}
+}
+
 const root=document.getElementById("tensor-reel");
 const el=q=>root.querySelector(q), all=q=>[...root.querySelectorAll(q)];
 const wheel=el(".wheel"),net=el(".net"),fields=el("#tr-sector"),basis=el("#tr-basis"),slider=el(".sweep"),left=el("#left"),right=el("#right"),common=el("#tr-shared");
@@ -249,6 +285,7 @@ const fmt=n=>n.toLocaleString("en-US");
 let rows=[],results=[],idx=0,key="",family="IIB",size=5,unit=62,first=3,second=4,count=-1,pins=[],pending=null,draft=null,undo=[],network=false,revisionId=0,controller,weight="",layoutWidth=0;
 const current=()=>draft||results[idx];
 const starters={IIB:["hhhh","hhhF5F5","hhF5F5F5F5","hF5F5F5F5F5F5","F5F5F5F5F5F5F5F5"],A:["Rx4","Rx3_F4x2","Rx2_F4x4","R_F4x6","F4x8"]};
+const menus=new Map();
 const cached=new Map(),positions=new Map(),lastUsed=new Map();
 const press=(b,on)=>b.setAttribute("aria-pressed",String(on));
 const tensorTitle=(r,i)=>names[r.fs[i].t]+" · "+(i+1);
@@ -262,6 +299,7 @@ function openDefault(f,n,preferred){
 }
 async function openSector(k,index){
  if(!Object.hasOwn(catalog,k))return;
+ clearTimeout(snapTimer);
  if(rows.length&&results.length)positions.set(key,results[idx].id);
  const request=++revisionId;controller?.abort();controller=new AbortController();
  key=k;family=k.split(":")[0];size=catalog[k][0];
@@ -272,8 +310,19 @@ async function openSector(k,index){
  for(const b of all("[data-theory]"))press(b,b.dataset.theory===(iib?"IIB":"IIA"));
  for(const b of all("[data-n]"))press(b,+b.dataset.n===size);
  for(const v of all("[data-terms]"))v.hidden=v.dataset.terms!==(iib?"IIB":"IIA");
- const options=Object.keys(catalog).filter(v=>v.startsWith(family+":")&&catalog[v][0]===size).sort((a,b)=>letters(b).filter(c=>c==="h"||c==="R").length-letters(a).filter(c=>c==="h"||c==="R").length||sectorName(a).localeCompare(sectorName(b)));
- fields.replaceChildren(...options.map(s=>new Option(sectorName(s),s)));fields.value=k;
+ const menuID=family+":"+size;
+ if(fields.dataset.menu!==menuID){
+   let items=menus.get(menuID);
+   if(!items){
+    items=Object.keys(catalog).filter(v=>v.startsWith(family+":")&&catalog[v][0]===size)
+     .map(id=>({id,name:sectorName(id),n:letters(id).filter(c=>c==="h"||c==="R").length}))
+     .sort((a,b)=>b.n-a.n||a.name.localeCompare(b.name));
+    menus.set(menuID,items)
+   }
+   fields.replaceChildren(...items.map(v=>new Option(v.name,v.id)));
+   fields.dataset.menu=menuID
+ }
+ fields.value=k;
  const amount=catalog[k][1].reduce((acc,f)=>acc+f[1],k===octic?intrinsic.length:0);
  el("#rowcount").textContent=fmt(amount)+(amount===1?" row":" rows");
  const notice=el(".notice");
@@ -284,7 +333,7 @@ async function openSector(k,index){
  try{
   let data=cached.get(k);
   if(!data){
-    data=(await Promise.all(catalog[k][1].map(file=>loadFile(k,file,controller.signal)))).flat();
+    data=await loadSectorData(k,controller.signal);
     if(request!==revisionId)return;
     if(k===octic)data.push(...macroRows());
     data.forEach((r,i)=>r.id=i);
@@ -297,7 +346,7 @@ async function openSector(k,index){
   const start=clamp(index??positions.get(k)??named[k]??rows.find(r=>r.id>=mid&&r.coeff!=="0")?.id??mid,0,rows.length-1);
   first=size-2;second=size-1;
   el(".loaded").hidden=false;notice.hidden=true;el(".share").disabled=false;
-  el(".precise").open=false;
+  layoutWidth=root.clientWidth;
   setPairs();rebuild(start)
  }catch(e){
    if(request!==revisionId)return;
@@ -339,7 +388,7 @@ for(const b of all("[data-n]"))b.onclick=()=>{if(+b.dataset.n!==size)openDefault
 basis.onchange=()=>openDefault(basis.value,size,key.split(":")[1]);
 fields.onchange=()=>openSector(fields.value);
 el(".norm-btn").onclick=()=>{
- const norm=el("#normalization");norm.hidden=!norm.hidden;el(".norm-btn").setAttribute("aria-expanded",String(!norm.hidden))
+ const norm=el("#normalization");norm.focus({preventScroll:true});norm.scrollIntoView({block:"center",behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"})
 };
 function pickView(isGraph){
  network=isGraph;pending=null;press(el(".graph"),network);press(el(".wires"),!network);draw()
@@ -347,7 +396,7 @@ function pickView(isGraph){
 el(".graph").onclick=()=>pickView(true);
 el(".wires").onclick=()=>pickView(false);
 async function copy(value,b){
- const label=b.textContent;
+ const label=b.textContent;if(label==="Copied")return;
  try{await navigator.clipboard.writeText(value);b.textContent="Copied";setTimeout(()=>b.textContent=label,1200)}
  catch{window.prompt("Copy this value",value)}
 }
@@ -362,16 +411,55 @@ function wireColor(r,x){
  return indexColor((a*3+b*5)%8)
 }
 const sym=t=>t.endsWith("b")?'<span class="over">'+t[0]+'</span>':t[0];
-const sign=c=>c==="0"||c==="?"?c:c.startsWith("-")?"−"+c.slice(1):"+"+c;
-const abbreviated=c=>c.replace(/^-|i$/g,"").split("/").some(part=>part.length>10);
-const compactDigits=s=>s.length>10?s.slice(0,5)+"…"+s.slice(-3):s;
+let digitLimit=10;
+function partsOf(value){
+ const [num,den]=value.replace(/^-|i$/g,"").split("/");
+ return {num,den,im:value.endsWith("i"),minus:value.startsWith("-")}
+}
+function abbreviated(value){
+ const {num,den}=partsOf(value);
+ return Math.max(num.length,den?.length||0)>digitLimit
+}
+function compactDigits(s){
+ if(s.length<=digitLimit)return s;
+ const tail=Math.max(2,Math.floor(digitLimit/3));
+ return s.slice(0,digitLimit-tail-2)+"…"+s.slice(-tail)
+}
+const popup=el(".exact-dialog");
+function showExact(){
+ const r=current();if(!r||r.coeff==="?")return;
+ const {num,den,im,minus}=partsOf(r.coeff);
+ const length=Math.max(num.length,den?.length||0);
+ const box=el(".fraction-view");
+ box.classList.toggle("huge",length>56);
+ box.classList.toggle("medium",length>19&&length<=56);
+ el(".numerator").textContent=num;
+ el(".denominator").hidden=!den;
+ el(".denominator").textContent=den||"";
+ el(".fraction-sign").textContent=minus?"−":"";
+ el(".imaginary").hidden=!im;
+ el(".digit-count").textContent=length<=19?"":fmt(num.length)+" digits"+(den?" / "+fmt(den.length)+" digits":"");
+ el(".copy").textContent="Copy coefficient";
+ wheel.scrollTo({top:idx*unit,behavior:"instant"});clearTimeout(snapTimer);
+ popup.showModal();
+ box.scrollTop=0
+}
+el(".expand").onclick=showExact;
+el(".dismiss").onclick=()=>popup.close();
+popup.onclick=e=>{if(e.target===popup)popup.close()};
 function equation(r,n){
  connect(r);
- const co=sign(r.coeff),im=co.endsWith("i"),bare=co.replace("i",""),long=abbreviated(r.coeff);
- const [num,den]=bare.slice(1).split("/");
- const amt=den?bare[0]+'<span class="ratio"><span>'+compactDigits(num)+'</span><span>'+compactDigits(den)+'</span></span>':bare[0]+compactDigits(num);
- let units=long?(den?4.65:6):den?1.23+.34*Math.max(num.length,den.length):.58*co.length+.36;
- if(weight)units+=1.22;
+ const {num,den,im,minus}=partsOf(r.coeff);
+ const sign=minus?"−":num==="0"||num==="?"?"":"+";
+ const amt=sign+(den?'<span class="ratio"><span>'+compactDigits(num)+'</span><span>'+compactDigits(den)+'</span></span>':compactDigits(num))+(im?"<i>i</i>":"");
+ const width=layoutWidth,small=width<535;
+ const maxDigits=Math.min(digitLimit,Math.max(num.length,den?.length||0));
+ const wide=maxDigits>6;
+ const gap=Math.min(width*.028,26);
+ const col=wide?Math.min(225,width*.245):Math.min(130,Math.max(width*.14,small?65:78));
+ const coefSize=Math.min(small?24:39,col/(.68+(im?.35:0)+(den?.31:.53)*maxDigits));
+ const available=width*.89-col-gap;
+ const widths=[];
  const groups=r.fs.map((f,i)=>{
    const ix=[...f.w].map((x,j)=>{
      const s=slot(i,j);
@@ -380,23 +468,52 @@ function equation(r,n){
    let out="";
    for(let j=0;j<f.d;j++)out+='<span class="d">'+(family==="IIB"?"D":"∇")+'</span>'+ix[j];
    out+='<span class="symbol" data-f="'+i+'">'+sym(f.t)+'</span>'+ix.slice(f.d).join("");
-   units+=1.08+.36*ix.length+.91*f.d;
+   widths.push(1.04+.34*ix.length+.82*f.d);
    return '<span class="factor" data-field="'+i+'">'+out+'</span>'
  });
- const width=root.clientWidth,wrap=width*.84/units<17,split=Math.ceil(groups.length/2);
- const font=Math.min(wrap?23:41,width*.84/(wrap?units*.66:units));
- return '<button type="button" role="option" class="term" style="font-size:'+font+'px" data-row="'+n+'" aria-selected="'+(n===idx)+'"><span class="eq"><span class="coef'+(long?' big':'')+'">'+amt+(im?"<i>i</i>":"")+'</span>'+(weight?'<span class="weight">'+weight+'</span>':"")+groups.slice(0,split).join("")+(wrap?'<span class="wrap"></span>':"")+groups.slice(split).join("")+'</span></button>'
+ if(weight){groups[0]='<span class="factor"><span class="weight">'+weight+'</span>'+groups[0]+'</span>';widths[0]+=1.4}
+ const total=widths.reduce((a,b)=>a+b,0);
+ let split=groups.length,widest=total;
+ if(available/total<19){
+   let prefix=0;
+   for(let i=1;i<groups.length;i++){
+    prefix+=widths[i-1];
+    const span=Math.max(prefix,total-prefix);
+    if(span<widest){widest=span;split=i}
+   }
+ }
+ const two=split<groups.length;
+ const font=Math.min(two?Math.min(23,unit*.345):Math.min(40,unit*.62),available/widest);
+ const lines='<span class="fline">'+groups.slice(0,split).join("")+'</span>'+(two?'<span class="fline">'+groups.slice(split).join("")+'</span>':"");
+ const anchored=size===8||wide||two;
+ const lead=anchored?'width:'+col+'px;':'';
+ const clue=num==="?"?"":' title="Show exact coefficient"';
+ return '<button type="button" role="option" class="term" style="font-size:'+font+'px" data-row="'+n+'" aria-selected="'+(n===idx)+'" tabindex="'+(n===idx?0:-1)+'"><span class="eq'+(anchored?' anchored':'')+'" style="column-gap:'+gap+'px"><span class="coef"'+clue+' style="'+lead+'font-size:'+Math.min(coefSize,Math.max(23,font*1.24))+'px">'+amt+'</span><span class="product">'+lines+'</span></span></button>'
 }
 let rangeStart=-1,rangeEnd=-1,snapTimer;
 function paintWindow(){
- const a=Math.max(idx-6,0),b=Math.min(results.length,idx+7);
- if(a===rangeStart&&b===rangeEnd){
-    for(const v of all(".term"))v.setAttribute("aria-selected",String(+v.dataset.row===idx));return
+ const a=Math.max(idx-4,0),b=Math.min(results.length,idx+5);
+ if(rangeStart<0||a>=rangeEnd||b<=rangeStart){
+  const html=[];
+  for(let i=a;i<b;i++)html.push(equation(results[i],i));
+  wheel.innerHTML='<div></div>'+html.join("")+'<div></div>';
+ }else{
+  const top=wheel.firstElementChild,bot=wheel.lastElementChild;
+  for(let i=rangeStart;i<a;i++)top.nextElementSibling.remove();
+  for(let i=rangeEnd;i>b;i--)bot.previousElementSibling.remove();
+  for(let i=rangeStart-1;i>=a;i--)top.insertAdjacentHTML("afterend",equation(results[i],i));
+  for(let i=rangeEnd;i<b;i++)bot.insertAdjacentHTML("beforebegin",equation(results[i],i));
+  for(const v of wheel.querySelectorAll(".term")){
+   const selected=+v.dataset.row===idx;
+   if(selected!==(v.getAttribute("aria-selected")==="true")){
+    v.setAttribute("aria-selected",String(selected));v.tabIndex=selected?0:-1;
+    if(!selected)for(const ix of v.querySelectorAll(".mark,.faint"))ix.classList.remove("mark","faint")
+   }
+  }
  }
  rangeStart=a;rangeEnd=b;
- const html=[];
- for(let i=a;i<b;i++)html.push(equation(results[i],i));
- wheel.innerHTML='<div style="height:'+a*unit+'px"></div>'+html.join("")+'<div style="height:'+(results.length-b)*unit+'px"></div>';
+ wheel.firstElementChild.style.height=a*unit+"px";
+ wheel.lastElementChild.style.height=(results.length-b)*unit+"px"
 }
 function rebuild(prefer){
  clearTimeout(snapTimer);
@@ -408,6 +525,7 @@ function rebuild(prefer){
  }
  idx=Math.max(0,results.findIndex(r=>r.id===prefer));
  rangeStart=-1;
+ digitLimit=clamp(Math.floor(layoutWidth/48),7,21);
  unit=el(".stage").getBoundingClientRect().height/5;
  wheel.style.overflowY=results.length>1?"auto":"hidden";
  slider.max=results.length;slider.disabled=results.length<=1;
@@ -428,9 +546,9 @@ function display(){
  const repo=el(".repo");
  repo.href="https://github.com/victorivo4/alpha3-bosonic-action/blob/"+revision+"/action/"+r.path;
  repo.textContent=r.path.split("/").pop()+" ↗";
- el(".number").textContent=r.coeff;
+
  el(".precise").hidden=r.coeff==="?";
- el(".precise summary").textContent=abbreviated(r.coeff)?"Full coefficient · "+fmt(r.coeff.replace(/\D/g,"").length)+" digits":"Exact coefficient";
+ el(".precise .expand").textContent=abbreviated(r.coeff)?"Full coefficient · "+fmt(r.coeff.replace(/\D/g,"").length)+" digits ↗":"Exact coefficient ↗";
  el(".precise").classList.toggle("large",abbreviated(r.coeff));
  el("#localcount").textContent=shared(r,first,second)+" shared";
  draw()
@@ -442,13 +560,13 @@ function jump(n,smooth=true){
  if(!smooth&&n!==idx){idx=n;pending=null;paintWindow();display()}
 }
 wheel.addEventListener("scroll",()=>{
- if(!results.length||draft||!unit)return;
+ if(!results.length||draft||!unit||popup.open)return;
  const n=clamp(Math.round(wheel.scrollTop/unit),0,results.length-1);
  if(n!==idx){idx=n;pending=null;paintWindow();display()}
  clearTimeout(snapTimer);
  if(Math.abs(wheel.scrollTop-idx*unit)>1)snapTimer=setTimeout(()=>jump(idx),110)
 },{passive:true});
-wheel.onclick=e=>{const b=e.target.closest("[data-row]");if(b&&+b.dataset.row!==idx)jump(+b.dataset.row)};
+wheel.onclick=e=>{const b=e.target.closest("[data-row]");if(!b)return;if(+b.dataset.row!==idx)jump(+b.dataset.row);else if(e.detail===0||e.target.closest(".coef"))showExact()};
 wheel.onkeydown=e=>{
  const steps={ArrowUp:idx-1,ArrowDown:idx+1,Home:0,End:results.length-1,PageUp:idx-5,PageDown:idx+5};
  if(Object.hasOwn(steps,e.key)){e.preventDefault();jump(steps[e.key],false);el('.term[aria-selected=true]').focus({preventScroll:true})}
@@ -490,7 +608,7 @@ function mark(){
    press(b,!draft&&set.has(s)||pending===s)
  }
  const help=network?"Select a pair count to trace those indices. Select a tensor to isolate its links.":pending!==null?(draft?"Pick a second slot to reconnect the two pairs.":"Dotted slots match stored rows. Other slots open Rewire."):draft?"Drag between slots or select two indices to reconnect them.":pins.length?pins.length+" pinned · "+fmt(results.length)+" matches · Select a pinned slot to release it.":"Select or drag between two slots to pin a contraction.";
- el(".hint").textContent=help;
+ defaultHint=help;el(".hint").textContent=help;
 }
 let focusGroup=null;
 function highlight(letters,info){
@@ -516,6 +634,7 @@ function draw(){
  network?drawNetwork(r):drawSlots(r);
  mark()
 }
+let lastDraw=0;
 function drawSlots(r){
  const w=net.clientWidth,small=w<525,hasE=r.fs.length>size;
  const groups=[[],[]],h=small?36:40;
@@ -582,7 +701,8 @@ function drawSlots(r){
    e.channel=gates[k]+((i+.5)*gates.length/through.length-k-.5)*(gap-1)
  });
  const old=new Map([...net.querySelectorAll("g[data-key] .strand")].map(p=>[p.parentNode.dataset.key,p.getAttribute("d")]));
- const move=net.dataset.shape===key+":"+w+":"+split&&!matchMedia("(prefers-reduced-motion: reduce)").matches;
+ const now=performance.now(),slow=now-lastDraw>85;lastDraw=now;
+ const move=slow&&net.dataset.shape===key+":"+w+":"+split&&!matchMedia("(prefers-reduced-motion: reduce)").matches;
  net.dataset.shape=key+":"+w+":"+split;
  const lines=edges.map(({x,s,t,A,B,bend,channel})=>{
    let d;
@@ -641,7 +761,7 @@ function drawNetwork(r){
 function clearLight(){
  if(!current())return;
  highlight([]);if(focusGroup){highlight(focusGroup.x,focusGroup.text)}
- else if(pending!==null)mark();
+
  else el(".hint").textContent=defaultHint
 }
 let defaultHint="";
@@ -657,7 +777,7 @@ net.addEventListener("pointerover",e=>{
  else if(b.dataset.letters)highlight([...b.dataset.letters],b.dataset.letters.split("").join("   "));
  else trace(b.dataset.key||b.dataset.wire)
 });
-net.addEventListener("pointerout",()=>{if(!current())return;highlight([]);if(focusGroup)highlight(focusGroup.x,focusGroup.text);else mark()});
+net.addEventListener("pointerout",clearLight);
 let start=null,noClick=false;
 net.addEventListener("pointerdown",e=>{
  noClick=false;
@@ -706,7 +826,7 @@ net.onclick=e=>{
 wheel.addEventListener("pointerover",e=>{
  if(e.target.dataset.x&&e.target.closest('[aria-selected="true"]'))trace(e.target.dataset.x)
 });
-wheel.addEventListener("pointerout",e=>{if(e.target.dataset.x&&current()){highlight([]);mark()}});
+wheel.addEventListener("pointerout",e=>{if(e.target.dataset.x&&current())clearLight()});
 window.addEventListener("keydown",e=>{if(e.key==="Escape"&&current()){pending=null;focusGroup=null;highlight([]);mark()}});
 new ResizeObserver(()=>{
  if(!results.length||!root.clientWidth||layoutWidth===root.clientWidth)return;
@@ -719,3 +839,5 @@ function route(){
 }
 window.addEventListener("hashchange",route);
 route();
+
+}
